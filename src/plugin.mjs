@@ -2,6 +2,8 @@ import { load, JSON_SCHEMA } from './yaml.mjs';
 import { readProfiles, compare, coverage, describe, reviewLine } from './planner.mjs';
 import { createConfigReader } from './config-file.mjs';
 
+import { createVaultPreview } from './vault-preview.mjs';
+
 const id = 'io.github.netcatty-tabby-ssh-import';
 const limit = 8 * 1024 * 1024;
 const cut = (text, size) => Array.from(text).slice(0, size).join('');
@@ -58,10 +60,15 @@ async function inventory(context, hosts) {
 }
 
 async function plan(context, source) {
-  const { groups, selected, complete } = await inventory(context, source.hosts);
+  return makePlan(source, await inventory(context, source.hosts));
+}
+
+function makePlan(source, { groups, selected, complete }) {
   const rows = compare(source.hosts, selected, complete);
   const known = new Set(groups.map(group => group.path));
-  return { rows, newGroups: source.groupPaths.filter(path => !known.has(path)), notices: source.notices };
+  const missing = source.groupPaths.filter(path => !known.has(path));
+  if (groups.length >= 1000) return { rows, newGroups: [], notices: [...source.notices, ...missing.map(path => '分组清单达到客户端上限，请手动核对：' + path)] };
+  return { rows, newGroups: missing, notices: source.notices };
 }
 
 function records({ rows, newGroups, notices }) {
@@ -81,10 +88,7 @@ function records({ rows, newGroups, notices }) {
 export default {
   activate(context, registerPreview) {
     const readConfig = createConfigReader(context, parse);
-    if (registerPreview) registerPreview(async (replace = false) => {
-      const source = await readConfig(replace);
-      return source && plan(context, source);
-    });
+    if (registerPreview) registerPreview(createVaultPreview(context, readConfig, makePlan));
     const importer = {
       detect: ({ payload }) => ({
         confidence: /\.ya?ml$/i.test(payload.fileName ?? '') ? 1 : 0.25, format: 'Tabby SSH',

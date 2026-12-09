@@ -85,19 +85,34 @@ function lookup(hosts) {
 }
 
 export function compare(hosts, existing, complete) {
+  const ssh = existing.filter(host => host.protocol === 'ssh');
   const sourceMatches = lookup(hosts);
-  const targetMatches = lookup(existing.filter(h => h.protocol === 'ssh'));
-  const matches = hosts.map(targetMatches);
+  const targetMatches = lookup(ssh);
+  const exact = (left, right) => clean(left.label) === clean(right.label) &&
+    addressKey(left.hostname) === addressKey(right.hostname);
+  const paired = new Map();
+  const reserved = new Set();
+  const allMatches = hosts.map(targetMatches);
+  hosts.forEach((host, index) => {
+    const candidates = allMatches[index].filter(target => exact(host, target));
+    if (candidates.length === 1 && sourceMatches(host).filter(other => exact(host, other)).length === 1) {
+      paired.set(host, candidates[0]);
+      reserved.add(candidates[0]);
+    }
+  });
+  const matches = hosts.map((host, index) => paired.has(host)
+    ? [paired.get(host)] : allMatches[index].filter(target => !reserved.has(target)));
   const claims = new Map();
   for (const candidates of matches) {
     for (const item of candidates) claims.set(item, (claims.get(item) ?? 0) + 1);
   }
   return hosts.map((host, index) => {
-    const targets = matches[index];
-    const neighbors = sourceMatches(host).filter(other => other !== host);
+    const occupied = !matches[index].length && allMatches[index].length > 0;
+    const targets = occupied ? allMatches[index] : matches[index];
+    const neighbors = paired.has(host) ? [] : sourceMatches(host).filter(other => other !== host && !paired.has(other));
     let action;
     if (!complete(host.group)) action = 'incomplete';
-    else if (neighbors.length || targets.length > 1 || targets.some(t => claims.get(t) > 1)) action = 'conflict';
+    else if (occupied || neighbors.length || targets.length > 1 || targets.some(t => claims.get(t) > 1)) action = 'conflict';
     else if (!targets.length) action = 'add';
     else {
       const old = targets[0];

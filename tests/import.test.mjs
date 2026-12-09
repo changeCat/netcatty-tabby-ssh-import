@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import plugin from '../dist/package/plugin.mjs';
-import { previewSections } from '../dist/package/preview-page.mjs';
 import { normalizePluginImporterRecords, mergePluginImporterDrafts } from '../vendor/netcatty/domain/pluginImporter.ts';
 import { applyGroupDefaults } from '../vendor/netcatty/domain/groupConfig.ts';
 import { compare, coverage, readProfiles } from '../src/planner.mjs';
@@ -22,6 +21,45 @@ test('same-group decisions and conflicting identities', () => {
   assert.deepEqual(difference([base, { ...base, label: '另一条' }], []), ['conflict','conflict']);
   assert.deepEqual(difference([{ ...base, label: '别名' }, { ...base, hostname: '新地址' }], [old]), ['conflict','conflict']);
   assert.deepEqual(difference([{...base, hostname:'2001:db8::1'}], [{...old, hostname:'2001:0db8:0:0:0:0:0:1'}]), ['same']);
+});
+
+test('reserve exact pairs before reviewing shared addresses', () => {
+  const message = {...base, label:'s3-OTMessage', hostname:'s3.serv00.com', username:'zhaoqi'};
+  const other = {...message, label:'s3-test', username:'liyuan'};
+  const dst = [ {...other, protocol:'ssh'}, {...message, hostname:'web3.serv00.com', protocol:'ssh'} ];
+  const rows = compare([message, other], dst, () => true);
+  assert.deepEqual(rows.map(row => row.action), ['manual', 'same']);
+  assert.deepEqual(rows[0].targets, [dst[1]]);
+  assert.deepEqual(rows[0].neighbors, []);
+  assert.deepEqual(difference([other, message], [dst[0], {...message,protocol:'ssh'}]), ['same','same']);
+  assert.deepEqual(difference([other,message], [dst[0]]), ['same','conflict']);
+  assert.deepEqual(difference([other,other], [dst[0]]), ['conflict','conflict']);
+});
+
+test('previews never open a host picker, incomplete groups cannot create hosts', async () => {
+  const h = harness([], 1);
+  h.context.vault.selectHosts = () => assert.fail('unexpected host picker');
+  const data = await h.preview();
+  assert.equal(data.rows[0].action, 'incomplete');
+  await assert.rejects(h.preview.apply(data.rows[0]), /手动/);
+  assert.deepEqual(h.edits, []);
+});
+
+test('apply rechecks current inventory and submits only the explicitly chosen change', async () => {
+  const h = harness();
+  const [row] = (await h.preview()).rows;
+  assert.equal(await h.preview.apply(row), true);
+  assert.deepEqual(h.edits, [{draft:base}]);
+  h.context.vault.listGroups = async () => ({ groups:[{path:base.group,hostCount:1}] });
+  await assert.rejects(h.preview.apply(row), /变化/);
+  assert.equal(h.edits.length, 1);
+  const renamed = harness([{...old, label:'以前'}]);
+  const [change] = (await renamed.preview.authorize()).rows;
+  assert.equal(await renamed.preview.apply(change), true);
+  assert.deepEqual(renamed.edits[0].draft, {label:base.label});
+  renamed.context.vault.selectHosts = async () => ({cancelled:true});
+  assert.equal(await renamed.preview.apply(change), false);
+  assert.equal(renamed.edits.length, 1);
 });
 
 test('group coverage includes other protocols and handles missing groups at the API limit', () => {
@@ -68,7 +106,11 @@ function harness(selected = [], groupCount = selected.length, selectCancelled = 
     commands: { registerCommand(id, fn) { commands.set(id,fn); } },
     vault: {
       async listGroups() { return { groups: groupCount ? [{path:base.group,hostCount:groupCount}] : [] }; },
-      async selectHosts() { return { cancelled:selectCancelled, hosts:selected.map(metadata => ({metadata,target:{handle:'handle',revision:'1'}})) }; },
+      async selectHosts() { return { cancelled:selectCancelled, hosts:selected.map((metadata, i) => ({metadata,target:{handle:'handle',revision:'1'},hostBindingToken:'host-' + i})) }; },
+      async resolveHostBindings({hostBindingTokens}) { return {hosts:hostBindingTokens.map(token => {
+        const metadata = selected[Number(token.slice(5))];
+        return {hostBindingToken:token, status:metadata ? 'available' : 'missing', metadata};
+      })}; },
       async requestHostDraft(draft) { edits.push(draft); return {status:'saved'}; },
     },
     ui: {
@@ -146,13 +188,13 @@ test('partial selection cannot emit a new host and cancellation stops preview', 
   await assert.rejects(harness().run('profiles: [ invalid PRIVATE_PASSWORD'), error => !error.message.includes('PRIVATE_'));
 });
 
-test('preview remembers only the file token and compares fresh contents after reactivation', async () => {
+test('preview reuses file and host authorizations and compares fresh contents after reactivation', async () => {
   const h = harness([old]);
   const closed = [];
   h.context.ui.closeFileHandle = async handle => closed.push(handle);
-  const first = await h.preview();
+  const first = await h.preview.authorize();
   assert.equal(first.rows[0].action, 'same');
-  assert.deepEqual([...h.context.storage.values()], ['token']);
+  assert.deepEqual([...h.context.storage.values()], ['token', ['host-0']]);
   const restarted = harness([old]);
   restarted.context.storage = h.context.storage;
   restarted.context.ui.openFile = async () => assert.fail('unexpected file picker');
@@ -161,9 +203,11 @@ test('preview remembers only the file token and compares fresh contents after re
     return { found: true, handleId: 'fresh', data: yaml.replace('192.0.2.1', '192.0.2.9') };
   };
   restarted.context.ui.closeFileHandle = async handle => closed.push(handle);
-  const sections = new Map(previewSections(await restarted.preview()));
-  assert.deepEqual(sections.get('会新增的主机'), []);
-  assert.match(sections.get('需要手动确认')[0], /192\.0\.2\.9.*192\.0\.2\.1/);
+  restarted.context.vault.selectHosts = () => assert.fail('unexpected host picker');
+  const {rows} = await restarted.preview();
+  assert.deepEqual(rows.map(row => row.action), ['manual']);
+  assert.equal(rows[0].host.hostname, '192.0.2.9');
+  assert.equal(rows[0].targets[0].hostname, '192.0.2.1');
   assert.deepEqual(closed, ['file', 'fresh']);
   assert.deepEqual(restarted.edits, []);
 });
@@ -172,7 +216,7 @@ test('cancelled or invalid replacement preserves the last good binding', async (
   const h = harness();
   const {storage, ui} = h.context;
   const before = await h.preview();
-  assert.match(new Map(previewSections(before)).get('会新增的主机')[0], /主机一/);
+  assert.deepEqual(before.rows.map(row => [row.host.label, row.action]), [['主机一', 'add']]);
   ui.openFile = async () => ({cancelled:true});
   assert.equal(await h.preview(true), null);
   ui.openFile = async () => ({cancelled:false,handleId:'invalid',data:'profiles: ['});
