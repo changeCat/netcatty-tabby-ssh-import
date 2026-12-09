@@ -1,5 +1,6 @@
 import { load, JSON_SCHEMA } from './yaml.mjs';
 import { readProfiles, compare, coverage, describe, reviewLine } from './planner.mjs';
+import { createConfigReader } from './config-file.mjs';
 
 const id = 'io.github.netcatty-tabby-ssh-import';
 const limit = 8 * 1024 * 1024;
@@ -56,8 +57,7 @@ async function inventory(context, hosts) {
   return { groups, selected, complete: coverage(groups, selected, rootComplete) };
 }
 
-async function plan(context, text) {
-  const source = parse(text);
+async function plan(context, source) {
   const { groups, selected, complete } = await inventory(context, source.hosts);
   const rows = compare(source.hosts, selected, complete);
   const known = new Set(groups.map(group => group.path));
@@ -79,13 +79,18 @@ function records({ rows, newGroups, notices }) {
 }
 
 export default {
-  activate(context) {
+  activate(context, registerPreview) {
+    const readConfig = createConfigReader(context, parse);
+    if (registerPreview) registerPreview(async (replace = false) => {
+      const source = await readConfig(replace);
+      return source && plan(context, source);
+    });
     const importer = {
       detect: ({ payload }) => ({
         confidence: /\.ya?ml$/i.test(payload.fileName ?? '') ? 1 : 0.25, format: 'Tabby SSH',
       }),
       async parse(invocation) {
-        const data = await plan(context, await readStream(invocation.input));
+        const data = await plan(context, parse(await readStream(invocation.input)));
         const output = records(data);
         const encoder = new TextEncoder();
         for (const record of output) {
@@ -98,11 +103,9 @@ export default {
     };
     context.subscriptions.add(context.providers.register(id + '.import', 'importer', importer));
     context.subscriptions.add(context.commands.registerCommand(id + '.review', async () => {
-      const chosen = await context.ui.openFile({ title: '选择 Tabby config.yaml', readAs: 'utf8', maxBytes: limit, filters: [{ name: 'Tabby YAML', extensions: ['yaml','yml'] }] });
-      if (chosen.cancelled) return;
-      let data;
-      try { data = await plan(context, chosen.data); }
-      finally { await context.ui.closeFileHandle(chosen.handleId); }
+      const source = await readConfig();
+      if (!source) return;
+      const data = await plan(context, source);
       const counts = key => data.rows.filter(row => row.action === key).length;
       const pending = data.rows.filter(row => !['same', 'add'].includes(row.action));
       const summary = '可新增 ' + counts('add') + ' · 已存在 ' + counts('same') + ' · 待核对 ' + (pending.length + data.notices.length);

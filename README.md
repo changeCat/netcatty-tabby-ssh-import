@@ -2,7 +2,13 @@
 
 在 Netcatty 官方客户端中，把 Tabby「配置和连接」里的 SSH 主机导入对应分组。新增主机使用 Netcatty 的分组代理设置。插件仅处理分组路径、名称、地址、端口和用户名。
 
-## 使用
+## 预览变更
+
+安装并启用插件后，在主机库左侧的 **扩展 → Tabby SSH 导入** 页面点击 **预览变更**。第一次选择 Tabby 的 `config.yaml`；Windows 默认路径为 `%APPDATA%\Tabby\config.yaml`。插件仅在本机保存 Netcatty 发放的文件授权标识。以后每次点击都会重新读取该文件，重启客户端后也可以使用。如果文件移走或授权失效，会重新打开选择框。需要切换 Tabby 配置时点 **更换配置文件**。
+
+页面分别列出会新增的主机、需要手动确认的主机、会新增的分组和已存在的主机。同名换地址时可以看到新旧地址。此页只读。已有目标组的成员仍需通过 Netcatty 的主机选择框共享，漏选的组会标为待确认。
+
+## 批量导入与单独改名
 
 1. 在 Netcatty 设置的插件页从 GitHub 安装 `https://github.com/changeCat/netcatty-tabby-ssh-import`，也可以选择 Release 的 `.ncpkg` 安装。
 2. 打开主机库的导入窗口，目标选择 **保留原分组**，选择 **Tabby SSH 主机与分组**，打开 Tabby 的 `config.yaml`。Windows 默认位置是 `%APPDATA%\Tabby\config.yaml`。

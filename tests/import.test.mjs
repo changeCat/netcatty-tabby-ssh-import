@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import plugin from '../dist/package/plugin.mjs';
+import { previewSections } from '../dist/package/preview-page.mjs';
 import { normalizePluginImporterRecords, mergePluginImporterDrafts } from '../vendor/netcatty/domain/pluginImporter.ts';
 import { applyGroupDefaults } from '../vendor/netcatty/domain/groupConfig.ts';
 import { compare, coverage, readProfiles } from '../src/planner.mjs';
@@ -58,8 +59,10 @@ profiles:
 
 function harness(selected = [], groupCount = selected.length, selectCancelled = false) {
   const saved = [], edits = [], commands = new Map();
-  let provider, pick = 'report';
+  let provider, preview, pick = 'report';
+  const storage = new Map();
   const context = {
+    storage,
     subscriptions: { add() {} },
     providers: { register(_, kind, handler) { assert.equal(kind,'importer'); provider = handler; } },
     commands: { registerCommand(id, fn) { commands.set(id,fn); } },
@@ -70,13 +73,16 @@ function harness(selected = [], groupCount = selected.length, selectCancelled = 
     },
     ui: {
       async openFile() { return {cancelled:false,data:yaml,handleId:'file'}; },
+      async bindFileHandle() { return {bindingToken:'token'}; },
+      async reopenFileHandle() { return {found:true, data:yaml, handleId:'reopened'}; },
+      async revokeFileBinding() {},
       async closeFileHandle() {}, async quickPick() { return pick; }, async confirm() { return true; },
       async saveFile({data}) { saved.push(data); return {cancelled:false,handleId:'out'}; },
     },
   };
-  plugin.activate(context);
+  plugin.activate(context, callback => { preview = callback; });
   return {
-    saved, edits, context, review(choice) { pick = choice; return [...commands.values()][0](); },
+    saved, edits, context, preview, review(choice) { pick = choice; return [...commands.values()][0](); },
     async run(source = yaml) {
       const bytes = new TextEncoder().encode(source), chunks = [bytes.slice(0,9),bytes.slice(9),null];
       const output = []; let ended = false;
@@ -138,4 +144,64 @@ test('partial selection cannot emit a new host and cancellation stops preview', 
   assert.equal(result.output.some(r=>r.draft?.kind==='host'),false);
   await assert.rejects(harness([],2,true).run(),/取消/);
   await assert.rejects(harness().run('profiles: [ invalid PRIVATE_PASSWORD'), error => !error.message.includes('PRIVATE_'));
+});
+
+test('preview remembers only the file token and compares fresh contents after reactivation', async () => {
+  const h = harness([old]);
+  const closed = [];
+  h.context.ui.closeFileHandle = async handle => closed.push(handle);
+  const first = await h.preview();
+  assert.equal(first.rows[0].action, 'same');
+  assert.deepEqual([...h.context.storage.values()], ['token']);
+  const restarted = harness([old]);
+  restarted.context.storage = h.context.storage;
+  restarted.context.ui.openFile = async () => assert.fail('unexpected file picker');
+  restarted.context.ui.reopenFileHandle = async token => {
+    assert.equal(token, 'token');
+    return { found: true, handleId: 'fresh', data: yaml.replace('192.0.2.1', '192.0.2.9') };
+  };
+  restarted.context.ui.closeFileHandle = async handle => closed.push(handle);
+  const sections = new Map(previewSections(await restarted.preview()));
+  assert.deepEqual(sections.get('会新增的主机'), []);
+  assert.match(sections.get('需要手动确认')[0], /192\.0\.2\.9.*192\.0\.2\.1/);
+  assert.deepEqual(closed, ['file', 'fresh']);
+  assert.deepEqual(restarted.edits, []);
+});
+
+test('cancelled or invalid replacement preserves the last good binding', async () => {
+  const h = harness();
+  const {storage, ui} = h.context;
+  const before = await h.preview();
+  assert.match(new Map(previewSections(before)).get('会新增的主机')[0], /主机一/);
+  ui.openFile = async () => ({cancelled:true});
+  assert.equal(await h.preview(true), null);
+  ui.openFile = async () => ({cancelled:false,handleId:'invalid',data:'profiles: ['});
+  const closed = [];
+  ui.closeFileHandle = async h => closed.push(h);
+  await assert.rejects(h.preview(true), /YAML/);
+  assert.deepEqual(closed, ['invalid']);
+  assert.deepEqual([...storage.values()], ['token']);
+  assert.deepEqual(h.edits, []);
+});
+
+test('missing file prompts again, successful replacement revokes only the stale token', async () => {
+  const h = harness();
+  await h.preview();
+  const revoked = [];
+  h.context.ui.reopenFileHandle = async () => ({found:false});
+  h.context.ui.bindFileHandle = async () => ({bindingToken:'new'});
+  h.context.ui.revokeFileBinding = async t => revoked.push(t);
+  await h.preview();
+  assert.deepEqual([...h.context.storage.values()], ['new']);
+  assert.deepEqual(revoked, ['token']);
+});
+
+test('binding storage failure releases both the new binding and the open handle', async () => {
+  const h = harness();
+  const log = [];
+  h.context.storage.set = async () => { throw new Error('storage unavailable'); };
+  h.context.ui.revokeFileBinding = async token => log.push(token);
+  h.context.ui.closeFileHandle = async handle => log.push(handle);
+  await assert.rejects(h.preview(), /storage unavailable/);
+  assert.deepEqual(log, ['token','file']);
 });

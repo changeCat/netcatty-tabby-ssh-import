@@ -1,6 +1,6 @@
 {
   "name": "netcatty-tabby-ssh-import",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Import Tabby SSH profiles and groups with conflict review",
@@ -13,7 +13,9 @@
     "vendor/netcatty/packages/plugin-cli"
   ],
   "devDependencies": {
+    "@remote-dom/core": "1.12.1",
     "@types/node": "^22",
+    "esbuild": "0.28.2",
     "js-yaml": "4.3.3",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
