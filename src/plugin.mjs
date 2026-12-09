@@ -2,7 +2,7 @@ import { load, JSON_SCHEMA } from './yaml.mjs';
 import { readProfiles, compare, coverage, describe, reviewLine } from './planner.mjs';
 import { createConfigReader } from './config-file.mjs';
 
-import { createVaultPreview } from './vault-preview.mjs';
+import { createVaultPreview, markKept } from './vault-preview.mjs';
 
 const id = 'io.github.netcatty-tabby-ssh-import';
 const limit = 8 * 1024 * 1024;
@@ -60,7 +60,7 @@ async function inventory(context, hosts) {
 }
 
 async function plan(context, source) {
-  return makePlan(source, await inventory(context, source.hosts));
+  return markKept(context.storage, makePlan(source, await inventory(context, source.hosts)));
 }
 
 function makePlan(source, { groups, selected, complete }) {
@@ -77,7 +77,7 @@ function records({ rows, newGroups, notices }) {
     if (row.action === 'add') {
       const { group, ...fields } = row.host;
       result.push({ type: 'draft', draft: { kind: 'host', value: { ...fields, protocol: 'ssh', ...(group ? { group } : {}) } } });
-    } else if (row.action !== 'same') {
+    } else if (row.action !== 'same' && !row.kept) {
       result.push({ type: 'warning', message: cut(reviewLine(row), 2000) });
     }
   }
@@ -111,8 +111,8 @@ export default {
       if (!source) return;
       const data = await plan(context, source);
       const counts = key => data.rows.filter(row => row.action === key).length;
-      const pending = data.rows.filter(row => !['same', 'add'].includes(row.action));
-      const summary = '可新增 ' + counts('add') + ' · 已存在 ' + counts('same') + ' · 待核对 ' + (pending.length + data.notices.length);
+      const pending = data.rows.filter(row => !row.kept && !['same', 'add'].includes(row.action));
+      const summary = '已保留 Netcatty ' + data.rows.filter(row => row.kept).length + ' · 可新增 ' + counts('add') + ' · 已存在 ' + counts('same') + ' · 待核对 ' + (pending.length + data.notices.length);
       const items = [
         { id: 'report', label: '保存完整核对清单', description: '包含新旧连接字段、冲突和待手动更新项目' },
         ...pending.filter(row => row.action === 'rename').slice(0, 49).map(row => ({
@@ -124,7 +124,7 @@ export default {
       if (!action) return;
       if (action === 'report') {
         const lines = [summary, ...data.newGroups.map(g => '新增分组｜' + g), ...data.notices,
-          ...data.rows.map(row => ['same','add'].includes(row.action) ? (row.action === 'add' ? '可新增｜' : '已存在｜') + describe(row.host) : reviewLine(row))];
+          ...data.rows.map(row => ['same','add'].includes(row.action) ? (row.action === 'add' ? '可新增｜' : '已存在｜') + describe(row.host) : (row.kept ? '已保留 Netcatty｜' : '') + reviewLine(row))];
         const saved = await context.ui.saveFile({ title: '保存 SSH 核对清单', defaultName: 'Tabby-SSH-核对清单.txt', data: lines.join('\n') + '\n', encoding: 'utf8' });
         if (!saved.cancelled) await context.ui.closeFileHandle(saved.handleId);
       } else {

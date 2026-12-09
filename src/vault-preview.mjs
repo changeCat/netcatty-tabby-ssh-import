@@ -3,6 +3,23 @@ import { coverage } from './planner.mjs';
 const storageKey = 'previewHostBindings';
 const identity = host => JSON.stringify([host.group || '', host.label, host.hostname, host.username, host.port ?? 22]);
 
+const keepPrefix = 'keep.';
+const canKeep = row => ['manual', 'rename'].includes(row.action) && row.targets.length === 1;
+async function decisionKey(row) {
+  const pair = JSON.stringify([identity(row.host), identity(row.targets[0])]);
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pair)));
+  return keepPrefix + [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function markKept(storage, plan) {
+  const keys = new Set(Array.from(await storage.keys({ prefix: keepPrefix })).filter(key => key.startsWith(keepPrefix)));
+  if (!keys.size) return plan;
+  await Promise.all(plan.rows.filter(canKeep).map(async row => {
+    row.kept = keys.has(await decisionKey(row));
+  }));
+  return plan;
+}
+
 async function resolve(context, tokens) {
   const hosts = [];
   for (let i = 0; i < tokens.length; i += 100) {
@@ -37,10 +54,20 @@ export function createVaultPreview(context, readConfig, makePlan) {
       rootComplete = await context.ui.confirm({ title: '核对未分组主机', message: '已共享 ' + count + ' 台未分组主机。这是目前全部未分组主机吗？', confirmLabel: '是，本次按此核对', cancelLabel: '待核对' });
     }
     const { groups } = await context.vault.listGroups();
-    return makePlan(source, { groups, selected, complete: coverage(groups, selected, rootComplete) });
+    return markKept(context.storage, makePlan(source, { groups, selected, complete: coverage(groups, selected, rootComplete) }));
   }
 
   preview.authorize = () => preview(false, true);
+  preview.setKept = async (row, keep) => {
+    if (!canKeep(row)) throw new Error('请先核对匹配的主机。');
+    const key = await decisionKey(row);
+    if (keep) await context.storage.set(key, true);
+    else await context.storage.delete(key);
+  };
+  preview.copyField = (row, key) => {
+    if (row.action !== 'manual' || !['label', 'hostname', 'port', 'username'].includes(key)) throw new Error('请选择一个有差异的连接字段。');
+    return context.clipboard.writeText(String(row.host[key]), '复制 Tabby 配置值');
+  };
   preview.apply = async (row) => {
     if (applying) throw new Error('正在应用另一项变更。');
     if (!['add', 'rename'].includes(row.action)) throw new Error('此项需要在主机库手动核对。');
@@ -50,7 +77,7 @@ export function createVaultPreview(context, readConfig, makePlan) {
       if (!fresh) throw new Error('已取消读取配置。');
       if (!row.host.group) throw new Error('请使用主机库的批量导入窗口核对未分组主机。');
       const match = fresh.rows.find(item => identity(item.host) === identity(row.host) && item.action === row.action);
-      if (!match || (row.action === 'rename' && identity(match.targets[0]) !== identity(row.targets[0]))) {
+      if (!match || match.kept || (row.action === 'rename' && identity(match.targets[0]) !== identity(row.targets[0]))) {
         throw new Error('配置、主机或授权范围已有变化，请重新预览。');
       }
       let request = { draft: { ...match.host } };

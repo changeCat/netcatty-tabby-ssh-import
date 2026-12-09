@@ -45,6 +45,34 @@ test('previews never open a host picker, incomplete groups cannot create hosts',
   assert.deepEqual(h.edits, []);
 });
 
+test('keep applies only to the reviewed pair, persists across previews and can be undone', async () => {
+  const current = {...old, hostname:'old.example'};
+  const h = harness([current]);
+  const row = (await h.preview.authorize()).rows[0];
+  await h.preview.setKept(row, true);
+  assert.equal((await h.preview()).rows[0].kept, true);
+  assert.equal((await h.run()).output.some(record => record.type === 'warning'), false);
+  current.hostname = 'changed.example';
+  assert.ok(!(await h.preview()).rows[0].kept);
+  current.hostname = 'old.example';
+  h.context.ui.reopenFileHandle = async () => ({found:true, handleId:'again', data:yaml.replace('192.0.2.1','changed.example')});
+  assert.ok(!(await h.preview()).rows[0].kept);
+  await h.preview.setKept(row, false);
+  assert.ok((await h.run()).output.some(record => record.type === 'warning'));
+  assert.deepEqual(h.edits, []);
+});
+
+test('manual endpoint change copies the selected Tabby field and never drafts a duplicate', async () => {
+  const h = harness([{...old, hostname:'old.example'}]);
+  const row = (await h.preview.authorize()).rows[0];
+  const copied = [];
+  h.context.clipboard = {writeText: async text => {copied.push(text); return true;}};
+  assert.equal(await h.preview.copyField(row,'hostname'), true);
+  assert.deepEqual(copied, [base.hostname]);
+  await assert.rejects(h.preview.apply(row), /手动/);
+  assert.deepEqual(h.edits, []);
+});
+
 test('apply rechecks current inventory and submits only the explicitly chosen change', async () => {
   const h = harness();
   const [row] = (await h.preview()).rows;

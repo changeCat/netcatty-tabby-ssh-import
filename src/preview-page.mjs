@@ -21,14 +21,14 @@ export function mountPreview(root, preview) {
   const results = el('div'), status = el('p', '首次预览请选择 Tabby 配置文件。');
   status.setAttribute('role', 'status');
   const run = button('预览变更', () => refresh(() => preview()));
-  const share = button('授权 / 补充主机', () => refresh(preview.authorize));
   const change = button('更换配置文件', () => refresh(() => preview(true)));
-  page.append(el('h2', 'Tabby SSH 导入'), run, share, change, status, results);
+  page.append(el('h2', 'Tabby SSH 导入'), run, change, status, results);
   root.append(page);
   let active = true, busy = false;
+  const applied = new WeakSet();
   function lock(flag) {
     busy = flag;
-    run.disabled = share.disabled = change.disabled = flag;
+    run.disabled = change.disabled = flag;
   }
 
   function paged(items, render, size = 6, renderPage = batch => batch.map(render)) {
@@ -60,19 +60,65 @@ export function mountPreview(root, preview) {
     node.append(head, body);
     return node;
   }
-  function hostCard(row) {
+  function manualSteps(row, changes, panel) {
+    panel.replaceChildren(el('p', '在左侧「主机」中找到 ' + describe(row.targets[0]) + '，编辑原主机，填入以下 Tabby 值并保存。'));
+    for (const [key, label] of changes) {
+      const line = el('p'), feedback = el('span');
+      line.append(el('code', label + ' · ' + value(row.host, key) + ' '), button('复制' + label, async () => {
+        if (busy) return;
+        lock(true);
+        try { feedback.textContent = await preview.copyField(row, key) ? '已复制' : '已取消复制'; }
+        catch { feedback.textContent = '可手动选中上面的值复制。'; }
+        finally { if (active) lock(false); }
+      }), feedback);
+      panel.append(line);
+    }
+    panel.append(button('保存后重新对比', () => refresh(() => preview())));
+  }
+  function hostCard(row, plan) {
     const card = el('article'), host = row.host;
-    card.append(el('h4', (host.group || '未分组') + ' / ' + host.label), el('p', actions[row.action]));
+    card.append(el('h4', (host.group || '未分组') + ' / ' + host.label), el('p', row.kept ? '使用 Netcatty 当前值' : actions[row.action]));
     if (row.action === 'manual' || row.action === 'rename') {
       const old = row.targets[0];
       const changes = fields.filter(([key]) => value(old, key) !== value(host, key));
       card.append(table(['字段', 'Netcatty 当前值', 'Tabby 配置值'], changes.map(([key, label]) => [label, value(old, key), value(host, key)])));
+      const panel = el('div');
+      if (!row.kept && row.action === 'manual') {
+        card.append(button('采用 Tabby 值（手动更新）', () => manualSteps(row, changes, panel)));
+      }
+      if (!row.kept && row.action === 'rename' && row.host.group) {
+        card.append(button('采用 Tabby 名称…', async () => {
+          if (busy) return;
+          lock(true);
+          try {
+            if (await preview.apply(row)) {
+              const fresh = await preview();
+              if (active && fresh) show(fresh);
+              status.textContent = 'Netcatty 已保存改名。';
+            } else panel.textContent = '已取消改名。';
+          } catch (error) { panel.textContent = error.message; }
+          finally { if (active) lock(false); }
+        }));
+      }
+      card.append(button(row.kept ? '撤销保留' : '保留 Netcatty', async () => {
+        if (busy) return;
+        lock(true);
+        try {
+          await preview.setKept(row, !row.kept);
+          row.kept = !row.kept;
+          if (active) {
+            show(plan);
+            status.textContent = row.kept ? '已记住这项差异。任一侧的连接信息变化后会重新提示。' : '已撤销保留，差异已回到待核对列表。';
+          }
+        } catch (error) { panel.textContent = error.message; }
+        finally { if (active) lock(false); }
+      }), panel);
     } else if (row.action === 'conflict') {
       const entries = [['Tabby 来源', host], ...row.targets.map(item => ['Netcatty 候选', item]), ...row.neighbors.map(item => ['同批 Tabby', item])];
       card.append(paged(entries, null, 5, batch => [table(['来源', '名称', '地址', '端口', '用户名'],
         batch.map(([origin, item]) => [origin, ...fields.map(([key]) => value(item, key))]))]));
     } else {
-      card.append(el('p', '点「授权 / 补充主机」共享此组全部成员后再核对。'));
+      card.append(el('p', '此组的主机尚未完整共享，补充授权后可以继续对比。'));
     }
     return card;
   }
@@ -83,35 +129,40 @@ export function mountPreview(root, preview) {
     return box;
   }
   function show(plan) {
-    const pending = plan.rows.filter(row => !['same', 'add'].includes(row.action));
+    const pending = plan.rows.filter(row => !row.kept && !['same', 'add'].includes(row.action));
     const same = plan.rows.filter(row => row.action === 'same');
     const adds = plan.rows.filter(row => row.action === 'add');
-    const ready = plan.rows.filter(row => row.host.group && ['add', 'rename'].includes(row.action));
+    const ready = plan.rows.filter(row => row.host.group && row.action === 'add');
     const groupMode = path => adds.some(row => row.host.group === path)
       ? '随新增主机使用此分组' : '通过主机库批量导入创建';
     const unchanged = el('details');
     unchanged.append(el('summary', '已一致的主机（' + same.length + '）'), paged(same, row => el('p', describe(row.host))));
-    results.replaceChildren(el('h2', '对比结果'),
-      section('需要核对', pending, hostCard),
+    results.replaceChildren(el('h2', '对比结果'));
+    const missing = [...new Set(pending.filter(row => row.action === 'incomplete').map(row => row.host.group || '未分组'))];
+    if (missing.length) {
+      results.append(el('p', '需补充主机授权的分组 · ' + missing.join('、')), button('授权 / 补充主机', () => refresh(preview.authorize)));
+    }
+    results.append(section('需要核对', pending, row => hostCard(row, plan)),
       section('会新增的主机', adds, row => el('p', describe(row.host))),
       section('会新增的分组', plan.newGroups, path => el('p', path + ' · ' + groupMode(path))), unchanged);
-    if (plan.notices.length) results.append(section('配置读取提示', plan.notices, text => el('p', text)));
-    results.append(el('h2', '应用到 Netcatty'));
-    if (ready.length > 1) results.append(el('p', '可逐项确认。一次新增多台可在主机库导入窗口中批量确认。'));
-    if (!ready.length) results.append(el('p', '本页没有可直接应用的主机变更。'));
-    if (pending.some(row => ['manual','conflict','incomplete'].includes(row.action))) {
-      results.append(el('p', '手动更新、匹配冲突和授权待补全的主机保留原配置。'));
+    const kept = plan.rows.filter(row => row.kept);
+    if (kept.length) {
+      const details = el('details');
+      details.append(el('summary', '已保留 Netcatty（' + kept.length + '）'), paged(kept, row => hostCard(row, plan)));
+      results.append(details);
     }
+    if (plan.notices.length) results.append(section('配置读取提示', plan.notices, text => el('p', text)));
+    if (ready.length) results.append(el('h2', '应用新增主机到 Netcatty'));
+    if (ready.length > 1) results.append(el('p', '可逐项确认。一次新增多台可在主机库导入窗口中批量确认。'));
+
     if (plan.rows.some(row => !row.host.group && ['add','rename'].includes(row.action))) {
       results.append(el('p', '未分组主机请通过主机库导入窗口或改名命令处理。'));
     }
-    const applied = new Set();
     results.append(paged(ready, row => {
       const card = el('article');
-      const summary = row.action === 'add' ? '新增主机 · ' + describe(row.host)
-        : '改名 · ' + row.host.group + ' / ' + row.targets[0].label + ' → ' + row.host.label;
+      const summary = '新增主机 · ' + describe(row.host);
       const receipt = el('p', applied.has(row) ? 'Netcatty 已确认保存。' : '');
-      const apply = button(row.action === 'add' ? '确认新增…' : '确认改名…', async () => {
+      const apply = button('确认新增…', async () => {
         if (busy || applied.has(row)) return;
         lock(true);
         apply.disabled = true;
@@ -125,7 +176,7 @@ export function mountPreview(root, preview) {
       });
       apply.disabled = applied.has(row);
       card.append(el('p', summary));
-      if (row.action === 'add') card.append(el('p', (plan.newGroups.includes(row.host.group) ? '使用新分组' : '使用已有分组') + ' · ' + row.host.group + ' · 继承分组代理'));
+      card.append(el('p', (plan.newGroups.includes(row.host.group) ? '使用新分组' : '使用已有分组') + ' · ' + row.host.group + ' · 继承分组代理'));
       card.append(apply, receipt);
       return card;
     }));
