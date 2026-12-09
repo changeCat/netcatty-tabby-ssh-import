@@ -1,0 +1,26 @@
+{
+  "name": "netcatty-tabby-ssh-import",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Import Tabby SSH profiles and groups with conflict review",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "vendor/netcatty/packages/plugin-contract",
+    "vendor/netcatty/packages/plugin-cli"
+  ],
+  "devDependencies": {
+    "@types/node": "^22",
+    "js-yaml": "4.3.3",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && tsx --tsconfig vendor/netcatty/tsconfig.json --test tests/*.test.mjs",
+    "pack:release": "npm run build --workspace @netcatty/plugin-contract && npm run build --workspace @netcatty/plugin-cli && node scripts/pack-release.mjs"
+  }
+}

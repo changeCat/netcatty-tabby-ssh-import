@@ -1,0 +1,135 @@
+const clean = value => typeof value === 'string' ? value.trim() : '';
+const invalidText = value => /[\u0000-\u001f\u007f]/u.test(value);
+const addressKey = address => {
+  const value = address.trim().toLowerCase();
+  if (value.includes(':')) {
+    try { return new URL('http://[' + value.replace(/^\[|\]$/g, '') + ']/').hostname; }
+    catch { /* Keep scoped IPv6 and other host literals as written. */ }
+  }
+  return value;
+};
+
+export function readProfiles(config) {
+  if (config?.encrypted) throw new Error('Tabby 配置已加密。请在 Tabby 解锁后提供可读的配置副本。');
+  if (!Array.isArray(config?.profiles)) throw new Error('文件中未找到 Tabby profiles 列表。');
+  const groups = new Map();
+  const duplicates = new Set();
+  for (const group of config.groups ?? []) {
+    if (!group?.id) continue;
+    if (groups.has(group.id)) duplicates.add(group.id);
+    groups.set(group.id, group);
+  }
+  const paths = new Map();
+  const resolve = id => {
+    if (!id) return '';
+    if (paths.has(id)) return paths.get(id);
+    const parts = [], seen = new Set();
+    for (let cursor = id; cursor; cursor = groups.get(cursor).parentGroupId) {
+      const group = groups.get(cursor);
+      const name = clean(group?.name);
+      if (!group || duplicates.has(cursor) || seen.has(cursor) || !name || /[/\\]/u.test(name) || invalidText(name)) {
+        throw new Error('分组路径缺失、重复或无法表示');
+      }
+      seen.add(cursor);
+      parts.unshift(name);
+    }
+    const path = parts.join('/');
+    if ([...path].length > 512) throw new Error('分组路径过长');
+    paths.set(id, path);
+    return path;
+  };
+  const notices = [], hosts = [];
+  const groupPaths = new Set();
+  for (const id of groups.keys()) {
+    try { groupPaths.add(resolve(id)); }
+    catch { notices.push('待确认分组：' + (clean(groups.get(id)?.name) || id)); }
+  }
+  for (const [index, profile] of config.profiles.entries()) {
+    if (profile?.type !== 'ssh' || profile.isTemplate || profile.isBuiltin) continue;
+    const label = clean(profile.name);
+    try {
+      const group = resolve(profile.group);
+      const layers = [profile.options, groups.get(profile.group)?.defaults?.ssh?.options, config.profileDefaults?.ssh?.options];
+      const option = (name, fallback) => layers.map(layer => layer?.[name]).find(value => value != null) ?? fallback;
+      const hostname = clean(option('host', ''));
+      const username = option('user', 'root');
+      const rawPort = option('port', 22);
+      const port = typeof rawPort === 'string' && /^\d+$/.test(rawPort) ? Number(rawPort) : rawPort;
+      if (!hostname || !label || [...label].length > 512 || [...hostname].length > 1024 ||
+          /[\s/@?#]/u.test(hostname) || typeof username !== 'string' || [...username].length > 512 ||
+          [label, hostname, username].some(invalidText) || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('名称、地址、账号或端口无效');
+      }
+      hosts.push({ label, hostname, username, port, group });
+    } catch (error) {
+      notices.push('待确认 SSH 配置 #' + (index + 1) + ' ' + label + '：' + error.message);
+    }
+  }
+  return { hosts, groupPaths: [...groupPaths], notices };
+}
+
+function lookup(hosts) {
+  const names = new Map(), addresses = new Map();
+  const key = (group, field) => JSON.stringify([group || '', field]);
+  for (const host of hosts) {
+    for (const [map, field] of [[names, clean(host.label)], [addresses, addressKey(host.hostname)]]) {
+      const k = key(host.group, field);
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(host);
+    }
+  }
+  return host => [...new Set([
+    ...(names.get(key(host.group, clean(host.label))) ?? []),
+    ...(addresses.get(key(host.group, addressKey(host.hostname))) ?? []),
+  ])];
+}
+
+export function compare(hosts, existing, complete) {
+  const sourceMatches = lookup(hosts);
+  const targetMatches = lookup(existing.filter(h => h.protocol === 'ssh'));
+  const matches = hosts.map(targetMatches);
+  const claims = new Map();
+  for (const candidates of matches) {
+    for (const item of candidates) claims.set(item, (claims.get(item) ?? 0) + 1);
+  }
+  return hosts.map((host, index) => {
+    const targets = matches[index];
+    const neighbors = sourceMatches(host).filter(other => other !== host);
+    let action;
+    if (!complete(host.group)) action = 'incomplete';
+    else if (neighbors.length || targets.length > 1 || targets.some(t => claims.get(t) > 1)) action = 'conflict';
+    else if (!targets.length) action = 'add';
+    else {
+      const old = targets[0];
+      if (addressKey(old.hostname) !== addressKey(host.hostname) || old.username !== host.username ||
+          (old.port ?? 22) !== host.port) action = 'manual';
+      else if (old.label !== host.label) action = 'rename';
+      else action = 'same';
+    }
+    return { host, targets, neighbors, action };
+  });
+}
+
+export function coverage(groups, selected, rootComplete) {
+  const counts = new Map(groups.map(({ path, hostCount }) => [path, hostCount]));
+  const shared = new Map();
+  for (const host of selected) shared.set(host.group, (shared.get(host.group) ?? 0) + 1);
+  return group => {
+    if (!group) return rootComplete;
+    if (!counts.has(group) && groups.length >= 1000) return false;
+    return (shared.get(group) ?? 0) === (counts.get(group) ?? 0);
+  };
+}
+
+export function describe(host) {
+  return (host.group || '未分组') + ' / ' + host.label + '  [' + host.username + '@' + host.hostname + ' · ' + (host.port ?? 22) + ']';
+}
+
+export function reviewLine(row) {
+  const reasons = { manual: '请手动更新', rename: '可确认改名', conflict: '匹配有歧义', incomplete: '该组已有主机未完整核对' };
+  const targets = row.targets.map(describe);
+  const neighbors = row.neighbors.map(describe);
+  return reasons[row.action] + '｜Tabby：' + describe(row.host) +
+    (targets.length ? '｜Netcatty：' + targets.join('；') : '') +
+    (neighbors.length ? '｜同批其他配置：' + neighbors.join('；') : '');
+}
