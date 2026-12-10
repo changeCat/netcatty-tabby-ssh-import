@@ -1,19 +1,19 @@
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { build as bundle } from 'esbuild';
+import { stampVersion } from './release-version.mjs';
 
 export const stage = 'dist/package';
 export async function build() {
-  const version = process.env.RELEASE_VERSION || JSON.parse(await readFile('package.json', 'utf8')).version;
-  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid release version');
-  const manifest = JSON.parse(await readFile('src/netcatty.plugin.json', 'utf8'));
+  const version = stampVersion(process.cwd(), process.env.RELEASE_VERSION);
+  console.log('构建版本 v' + version);
   const require = createRequire(import.meta.url);
   const yamlRoot = dirname(require.resolve('js-yaml/package.json'));
   await mkdir(stage, { recursive: true });
-  await writeFile(join(stage, 'netcatty.plugin.json'), JSON.stringify({ ...manifest, version }, null, 2) + '\n');
-  for (const file of ['host.mjs', 'plugin.mjs', 'planner.mjs', 'config-file.mjs', 'preview-page.mjs', 'vault-preview.mjs']) {
+  await writeFile(join(stage, 'version.mjs'), 'export const version = ' + JSON.stringify(version) + ';\n');
+  for (const file of ['netcatty.plugin.json', 'host.mjs', 'plugin.mjs', 'planner.mjs', 'config-file.mjs', 'preview-page.mjs', 'vault-preview.mjs']) {
     await copyFile('src/' + file, join(stage, file));
   }
   await bundle({

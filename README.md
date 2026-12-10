@@ -51,4 +51,8 @@ npm test
 npm run pack:release
 ```
 
-包生成在 `dist/`。GitHub Actions 测试每次分支推送，使用固定提交的官方 Netcatty CLI 校验包。推送 main 后自动递增补丁版本并发布带安装包的 GitHub Release。相同提交重跑时使用已有版本。
+安装后可在 **Tabby SSH 导入** 标题旁查看当前插件版本。安装包生成在 `dist/`，文件名、插件清单和页面展示使用同一版本号。
+
+本地构建和 GitHub Actions 默认查询 `origin` 上的正式标签（`vX.Y.Z`），因此构建时需要能访问远端。首次构建使用项目版本。重新构建已发布的干净提交时复用该提交的标签；有新提交或本地改动时，取远端最高正式版本的下一补丁号。重复构建同一份改动会复用该版本。构建会将版本写入 `package.json`、`package-lock.json` 和插件清单。
+
+GitHub Actions 测试每次分支推送，使用固定提交的官方 Netcatty CLI 校验包。推送 main 后发布带安装包的 GitHub Release。手动运行工作流时，也可为尚未发布的提交指定更高的正式版本，例如 `v0.2.0`。

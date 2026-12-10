@@ -4,6 +4,10 @@ on:
   push:
     branches: ['**']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选的正式版本标签，例如 v0.2.0。留空自动计算。'
+        required: false
 
 permissions:
   contents: read
@@ -29,9 +33,15 @@ jobs:
           cache: npm
       - name: Select package version
         id: version
-        run: echo "version=$(node scripts/release-version.mjs)" >> "$GITHUB_OUTPUT"
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          version=$(node scripts/release-version.mjs)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: npm ci --ignore-scripts
       - run: npm test
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
       - name: Pack and validate
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
