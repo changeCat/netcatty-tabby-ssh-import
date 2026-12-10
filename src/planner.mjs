@@ -1,5 +1,14 @@
 const clean = value => typeof value === 'string' ? value.trim() : '';
 const invalidText = value => /[\u0000-\u001f\u007f]/u.test(value);
+function localKeyPath(ref) {
+  if (typeof ref !== 'string') return '';
+  // Tabby's desktop file provider prefixes the native path verbatim, including spaces and %.
+  let path = ref.replace(/^file:\/\//i, '');
+  if (/^\/[a-z]:[\\/]/i.test(path)) path = path.slice(1);
+  if (!/^(?:[a-z]:[\\/]|\/|\\\\|~[\\/])/i.test(path) || invalidText(path) ||
+      path.length > 8192 || /-----BEGIN|-----END/.test(path)) return '';
+  return path;
+}
 const addressKey = address => {
   const value = address.trim().toLowerCase();
   if (value.includes(':')) {
@@ -60,7 +69,15 @@ export function readProfiles(config) {
           [label, hostname, username].some(invalidText) || !Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error('名称、地址、账号或端口无效');
       }
-      hosts.push({ label, hostname, username, port, group });
+      const auth = option('auth', null);
+      const refs = option('privateKeys', []);
+      let keyPaths = [];
+      if ((!auth || auth === 'publicKey' || auth === 'auto') && Array.isArray(refs) && refs.length) {
+        keyPaths = [...new Set(refs.map(localKeyPath).filter(Boolean))];
+        if (!keyPaths.length) notices.push(label + '：密钥不是可识别的本地文件路径，请在 Netcatty 中核对认证。');
+        else if (keyPaths.length > 1) notices.push(label + '：新增主机时仅绑定首个本地密钥文件。');
+      }
+      hosts.push({ label, hostname, username, port, group, ...(keyPaths.length ? { keyPaths } : {}) });
     } catch (error) {
       notices.push('待确认 SSH 配置 #' + (index + 1) + ' ' + label + '：' + error.message);
     }

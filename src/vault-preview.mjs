@@ -1,4 +1,5 @@
 import { coverage } from './planner.mjs';
+import { inGroup, selectionFile } from './selection.mjs';
 
 const storageKey = 'previewHostBindings';
 const identity = host => JSON.stringify([host.group || '', host.label, host.hostname, host.username, host.port ?? 22]);
@@ -58,6 +59,13 @@ export function createVaultPreview(context, readConfig, makePlan) {
   }
 
   preview.authorize = () => preview(false, true);
+  preview.saveSelection = async selection => {
+    const file = await context.ui.saveFile({ title: '保存所选主机与分组', defaultName: 'Tabby-所选变更.yaml',
+      data: selectionFile(selection), encoding: 'utf8' });
+    if (file.cancelled) return false;
+    await context.ui.closeFileHandle(file.handleId);
+    return true;
+  };
   preview.setKept = async (row, keep) => {
     if (!canKeep(row)) throw new Error('请先核对匹配的主机。');
     const key = await decisionKey(row);
@@ -68,19 +76,34 @@ export function createVaultPreview(context, readConfig, makePlan) {
     if (row.action !== 'manual' || !['label', 'hostname', 'port', 'username'].includes(key)) throw new Error('请选择一个有差异的连接字段。');
     return context.clipboard.writeText(String(row.host[key]), '复制 Tabby 配置值');
   };
-  preview.apply = async (row) => {
+  preview.copyKeyPath = (row, path) => {
+    if (!row.host.keyPaths?.includes(path)) throw new Error('请选择此主机的本地密钥路径。');
+    return context.clipboard.writeText(path, '复制本地密钥文件路径');
+  };
+  preview.apply = async (row, allowedGroups, reauthorizeGroup = false) => {
     if (applying) throw new Error('正在应用另一项变更。');
     if (!['add', 'rename'].includes(row.action)) throw new Error('此项需要在主机库手动核对。');
     applying = true;
     try {
-      const fresh = await preview();
+      let fresh = await preview();
       if (!fresh) throw new Error('已取消读取配置。');
       if (!row.host.group) throw new Error('请使用主机库的批量导入窗口核对未分组主机。');
-      const match = fresh.rows.find(item => identity(item.host) === identity(row.host) && item.action === row.action);
-      if (!match || match.kept || (row.action === 'rename' && identity(match.targets[0]) !== identity(row.targets[0]))) {
+      const findRow = plan => plan.rows.find(item => identity(item.host) === identity(row.host));
+      if (reauthorizeGroup && findRow(fresh)?.action === 'incomplete') {
+        fresh = await preview.authorize();
+        if (!fresh) return false;
+      }
+      const match = findRow(fresh);
+      if (!match || match.action !== row.action || match.kept || (row.action === 'rename' && identity(match.targets[0]) !== identity(row.targets[0]))) {
         throw new Error('配置、主机或授权范围已有变化，请重新预览。');
       }
       let request = { draft: { ...match.host } };
+      if (row.action === 'add' && (row.host.keyPaths?.length || match.host.keyPaths?.length)) {
+        throw new Error('带本地密钥的主机请通过批量导入应用，请重新预览。');
+      }
+      if (allowedGroups && fresh.newGroups.some(path => inGroup(match.host.group, path) && !allowedGroups.has(path))) {
+        throw new Error('目标分组已有变化，请重新预览。');
+      }
       if (row.action === 'rename') {
         const choice = await context.vault.selectHosts({ title: '请选择要改名的主机：' + match.targets[0].label });
         if (choice.cancelled) return false;

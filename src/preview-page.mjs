@@ -1,4 +1,5 @@
 import { describe } from './planner.mjs';
+import { createSelection, canApplyDirectly } from './selection.mjs';
 
 const fields = [['label', '名称'], ['hostname', '地址'], ['port', '端口'], ['username', '用户名']];
 const actions = { manual: '手动更新已有主机', rename: '可改名', conflict: '有多个匹配，请核对', incomplete: '主机授权待补全' };
@@ -47,7 +48,7 @@ export function mountPreview(root, preview, version) {
   page.append(header, hint);
   root.append(page);
   let active = true, busy = false;
-  const applied = new WeakSet();
+  const selections = new WeakMap();
   function lock(flag) {
     busy = flag;
     run.disabled = change.disabled = close.disabled = flag;
@@ -106,9 +107,48 @@ export function mountPreview(root, preview, version) {
     }
     panel.append(button('保存后重新对比', () => refresh(() => preview())));
   }
+  function keyPaths(row) {
+    return paged(row.host.keyPaths, path => {
+      const line = el('div'), feedback = el('span');
+      line.className = 'key-path';
+      feedback.setAttribute('role', 'status');
+      const copy = button('复制路径', async () => {
+        if (busy) return;
+        lock(true);
+        try { feedback.textContent = await preview.copyKeyPath(row, path) ? '已复制' : '已取消复制'; }
+        catch { feedback.textContent = '可选中路径手动复制。'; }
+        finally { if (active) lock(false); }
+      });
+      line.append(el('code', path), copy, feedback);
+      return line;
+    });
+  }
+  function existingKeyReview(rows) {
+    const box = el('section'), search = el('input'), matches = el('div');
+    box.className = 'result-group key-review';
+    search.type = 'text';
+    search.placeholder = '搜索主机名、地址或分组';
+    search.setAttribute('aria-label', search.placeholder);
+    const title = el('h3', '已有主机的本地密钥');
+    title.append(el('span', String(rows.length)));
+    box.append(title, el('p', '这里列出 Tabby 配置的路径。要补配密钥，请编辑 Netcatty 中的原主机，在「本地密钥文件」中粘贴路径，按回车添加，再保存主机。'), search, matches);
+    function draw() {
+      const term = search.value.trim().toLowerCase();
+      const filtered = rows.filter(row => describe(row.host).toLowerCase().includes(term));
+      matches.replaceChildren(filtered.length ? paged(filtered, row => {
+        const entry = el('article');
+        entry.append(el('h4', describe(row.host)), keyPaths(row));
+        return entry;
+      }, 4) : el('p', '没有匹配的主机。'));
+    }
+    search.oninput = draw;
+    draw();
+    return box;
+  }
   function hostCard(row, plan) {
     const card = el('article'), host = row.host;
     card.append(el('h4', (host.group || '未分组') + ' / ' + host.label), el('p', row.kept ? '使用 Netcatty 当前值' : actions[row.action]));
+    if (host.keyPaths?.length) card.append(el('p', 'Tabby 本地密钥文件（需手动核对）'), keyPaths(row));
     if (row.action === 'manual' || row.action === 'rename') {
       const old = row.targets[0];
       const changes = fields.filter(([key]) => value(old, key) !== value(host, key));
@@ -156,10 +196,11 @@ export function mountPreview(root, preview, version) {
     }
     return card;
   }
-  function section(title, items, render) {
+  function section(title, items, render, selector) {
     const box = el('section');
     const titleLine = el('h3', title);
     titleLine.append(el('span', String(items.length)));
+    if (selector && items.length) titleLine.append(selector);
     box.className = 'result-group';
     box.append(titleLine);
     if (items.length) box.append(paged(items, render));
@@ -169,19 +210,81 @@ export function mountPreview(root, preview, version) {
     const pending = plan.rows.filter(row => !row.kept && !['same', 'add'].includes(row.action));
     const same = plan.rows.filter(row => row.action === 'same');
     const adds = plan.rows.filter(row => row.action === 'add');
-    const ready = plan.rows.filter(row => row.host.group && row.action === 'add');
-    const groupMode = path => adds.some(row => row.host.group === path)
-      ? '随新增主机使用此分组' : '通过主机库批量导入创建';
+    if (!selections.has(plan)) selections.set(plan, createSelection(plan));
+    const selection = selections.get(plan);
+    const count = el('span'), guidance = el('p');
+    const batchHelp = '在主机库导入窗口选择「Tabby SSH 主机与分组」和「保留原分组」，打开刚保存的文件并确认。';
+    const checks = new WeakMap();
+    function option(label, selected, toggle) {
+      const line = el('label'), input = el('input');
+      input.type = 'checkbox';
+      input.checked = selected();
+      checks.set(input, selected);
+      input.onchange = () => {
+        if (!busy) toggle(input.checked);
+        updateSelection();
+      };
+      line.className = 'selection-option';
+      line.append(input, el('span', label));
+      return line;
+    }
+    function updateSelection() {
+      for (const input of results.querySelectorAll('input[type="checkbox"]')) input.checked = checks.get(input)();
+      count.textContent = '已选 ' + selection.hosts.size + ' 台主机、' + selection.groups.size + ' 个新分组';
+      apply.disabled = !(selection.hosts.size || selection.groups.size);
+      const direct = canApplyDirectly(selection);
+      apply.textContent = direct ? '应用所选变更…' : '保存所选导入文件…';
+      guidance.textContent = direct ? '将在 Netcatty 中逐台确认新增主机。' : '保存后，' + batchHelp;
+    }
+    const apply = button('', async () => {
+      if (busy || !(selection.hosts.size || selection.groups.size)) return;
+      lock(true);
+      updateSelection();
+      const total = selection.hosts.size;
+      let saved = 0;
+      try {
+        if (canApplyDirectly(selection)) {
+          const changedGroups = new Set();
+          for (const row of selection.hosts) {
+            if (!active) return;
+            status.textContent = '正在确认 ' + (saved + 1) + ' / ' + total + ' · ' + row.host.label;
+            if (!await preview.apply(row, selection.groups, changedGroups.has(row.host.group))) break;
+            saved++;
+            changedGroups.add(row.host.group);
+          }
+          status.textContent = '已保存 ' + saved + ' / ' + total + ' 台所选主机。' + (saved < total ? '已停止后续新增。' : '');
+        } else {
+          status.textContent = await preview.saveSelection(selection)
+            ? '所选导入文件已保存。' + batchHelp : '已取消保存。';
+        }
+      } catch (error) {
+        status.textContent = (saved ? '已保存 ' + saved + ' / ' + total + ' 台。' : '') + (error.message || '应用失败，请重新预览。');
+      } finally {
+        if (active) {
+          lock(false);
+          if (saved) results.replaceChildren();
+          else updateSelection();
+        }
+      }
+    });
     const unchanged = el('details');
-    unchanged.append(el('summary', '已一致的主机（' + same.length + '）'), paged(same, row => el('p', describe(row.host))));
+    const reviewKeys = same.filter(row => row.host.keyPaths?.length)
+      .sort((a, b) => a.host.keyPaths.length - b.host.keyPaths.length);
+    unchanged.append(el('summary', '连接字段已一致的主机（' + same.length + '）'), paged(same, row => el('p', describe(row.host))));
     results.replaceChildren();
     const missing = [...new Set(pending.filter(row => row.action === 'incomplete').map(row => row.host.group || '未分组'))];
     if (missing.length) {
       results.append(el('p', '需补充主机授权的分组 · ' + missing.join('、')), button('授权 / 补充主机', () => refresh(preview.authorize)));
     }
     results.append(section('需要核对', pending, row => hostCard(row, plan)),
-      section('会新增的主机', adds, row => el('p', describe(row.host))),
-      section('会新增的分组', plan.newGroups, path => el('p', path + ' · ' + groupMode(path))), unchanged);
+      section('会新增的主机', adds, row => option(describe(row.host) + (row.host.keyPaths?.length ? ' · 密钥文件：' + row.host.keyPaths[0] : ''),
+        () => selection.hosts.has(row), checked => selection.host(row, checked)),
+        option('全选主机', () => selection.hosts.size === adds.length, checked => adds.forEach(row => selection.host(row, checked)))),
+      section('会新增的分组', plan.newGroups, path => option(path,
+        () => selection.groups.has(path), checked => selection.group(path, checked)),
+        option('全选分组', () => selection.groups.size === plan.newGroups.length, checked => plan.newGroups.forEach(path => selection.group(path, checked)))));
+    if (reviewKeys.length) results.append(existingKeyReview(reviewKeys));
+    results.append(unchanged);
     const kept = plan.rows.filter(row => row.kept);
     if (kept.length) {
       const details = el('details');
@@ -189,36 +292,16 @@ export function mountPreview(root, preview, version) {
       results.append(details);
     }
     if (plan.notices.length) results.append(section('配置读取提示', plan.notices, text => el('p', text)));
-    if (plan.rows.some(row => !row.host.group && ['add','rename'].includes(row.action))) {
-      results.append(el('p', '未分组主机请通过主机库导入窗口或改名命令处理。'));
-    }
-    if (!ready.length) return;
+    if (!adds.length && !plan.newGroups.length) return;
     const applySection = el('section');
     applySection.className = 'apply-section';
-    applySection.append(el('h2', '应用新增主机到 Netcatty'));
-    if (ready.length > 1) applySection.append(el('p', '可逐项确认。一次新增多台可在主机库导入窗口中批量确认。'));
-    applySection.append(paged(ready, row => {
-      const card = el('article');
-      const receipt = el('p', applied.has(row) ? 'Netcatty 已确认保存。' : '');
-      const apply = button('确认新增…', async () => {
-        if (busy || applied.has(row)) return;
-        lock(true);
-        apply.disabled = true;
-        try {
-          const saved = await preview.apply(row);
-          if (saved) applied.add(row);
-          receipt.textContent = saved ? 'Netcatty 已确认保存。' : '已取消，本项未应用。';
-        } catch (error) {
-          receipt.textContent = error.message || '应用失败，请重新预览核对。';
-        } finally { if (active) { lock(false); apply.disabled = applied.has(row); } }
-      });
-      apply.disabled = applied.has(row);
-      card.append(el('h4', row.host.label), el('code', row.host.username + '@' + row.host.hostname + ' · ' + (row.host.port ?? 22)));
-      card.append(el('p', (plan.newGroups.includes(row.host.group) ? '使用新分组' : '使用已有分组') + ' · ' + row.host.group + ' · 继承分组代理'));
-      card.append(apply, receipt);
-      return card;
-    }));
+    const bar = el('div');
+    bar.className = 'actions';
+    apply.className = 'primary';
+    bar.append(apply, count);
+    applySection.append(el('h2', '应用所选变更'), guidance, bar);
     results.append(applySection);
+    updateSelection();
   }
   async function refresh(operation) {
     if (busy) return;

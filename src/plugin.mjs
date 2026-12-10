@@ -11,7 +11,14 @@ function parse(text) {
   let config;
   try { config = load(text, { schema: JSON_SCHEMA }); }
   catch { throw new Error('YAML 解析失败。请选择有效的 Tabby config.yaml。'); }
-  return readProfiles(config);
+  const source = readProfiles(config);
+  if (Object.hasOwn(config, 'netcattySelectedGroups')) {
+    if (!Array.isArray(config.netcattySelectedGroups) || !config.netcattySelectedGroups.every(path => typeof path === 'string')) {
+      throw new Error('所选导入文件的分组清单无效，请重新预览。');
+    }
+    source.allowedGroups = new Set(config.netcattySelectedGroups);
+  }
+  return source;
 }
 
 async function readStream(input) {
@@ -67,16 +74,31 @@ function makePlan(source, { groups, selected, complete }) {
   const rows = compare(source.hosts, selected, complete);
   const known = new Set(groups.map(group => group.path));
   const missing = source.groupPaths.filter(path => !known.has(path));
+  if (source.allowedGroups && missing.some(path => !source.allowedGroups.has(path))) {
+    throw new Error('勾选时已存在的分组现已缺失，请重新预览并选择要创建的分组。');
+  }
   if (groups.length >= 1000) return { rows, newGroups: [], notices: [...source.notices, ...missing.map(path => '分组清单达到客户端上限，请手动核对：' + path)] };
   return { rows, newGroups: missing, notices: source.notices };
 }
 
 function records({ rows, newGroups, notices }) {
   const result = newGroups.map(path => ({ type: 'draft', draft: { kind: 'group', value: { path } } }));
+  const keyIds = new Map();
   for (const row of rows) {
     if (row.action === 'add') {
-      const { group, ...fields } = row.host;
-      result.push({ type: 'draft', draft: { kind: 'host', value: { ...fields, protocol: 'ssh', ...(group ? { group } : {}) } } });
+      const { group, keyPaths, ...fields } = row.host;
+      const keyPath = keyPaths?.[0];
+      if (keyPath && !keyIds.has(keyPath)) {
+        const id = 'tabby-key-' + keyIds.size;
+        const name = keyPath.split(/[\\/]/).pop() || 'SSH 密钥';
+        // Netcatty uses ED25519 as its default display type for file references.
+        const type = /rsa/i.test(name) ? 'RSA' : /ecdsa/i.test(name) ? 'ECDSA' : 'ED25519';
+        result.push({ type: 'draft', draft: { kind: 'key', value: { id, label: cut(name, 512), type, filePath: keyPath } } });
+        keyIds.set(keyPath, id);
+      }
+      result.push({ type: 'draft', draft: { kind: 'host', value: {
+        ...fields, protocol: 'ssh', ...(group ? { group } : {}), ...(keyPath ? { identityFileId: keyIds.get(keyPath) } : {}),
+      } } });
     } else if (row.action !== 'same' && !row.kept) {
       result.push({ type: 'warning', message: cut(reviewLine(row), 2000) });
     }

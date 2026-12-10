@@ -4,6 +4,8 @@ import plugin from '../dist/package/plugin.mjs';
 import { normalizePluginImporterRecords, mergePluginImporterDrafts } from '../vendor/netcatty/domain/pluginImporter.ts';
 import { applyGroupDefaults } from '../vendor/netcatty/domain/groupConfig.ts';
 import { compare, coverage, readProfiles } from '../src/planner.mjs';
+import { canApplyDirectly, createSelection } from '../src/selection.mjs';
+import { resolveHostAuth } from '../vendor/netcatty/domain/sshAuth.ts';
 
 const base = { group: '公司/上海', label: '主机一', hostname: '192.0.2.1', username: 'ops', port: 2222 };
 const old = { ...base, protocol: 'ssh' };
@@ -120,7 +122,7 @@ profiles:
   - type: ssh
     group: s
     name: 主机一
-    options: { host: 192.0.2.1, socksProxyHost: PRIVATE_PROXY, password: PRIVATE_PASSWORD, privateKeys: [PRIVATE_KEY] }
+    options: { host: 192.0.2.1, socksProxyHost: PRIVATE_PROXY, auth: password, password: PRIVATE_PASSWORD, privateKeys: [PRIVATE_KEY] }
 `;
 
 function harness(selected = [], groupCount = selected.length, selectCancelled = false) {
@@ -206,6 +208,115 @@ test('review only submits the label against the selected host revision', async (
   const h = harness([{...old,label:'previous'}]);
   await h.review('0');
   assert.deepEqual(h.edits,[{target:{handle:'handle',revision:'1'},expectedRevision:'1',draft:{label:base.label}}]);
+});
+
+test('selected import binds only selected hosts to reusable local file references', async () => {
+  const h = harness();
+  const path = 'D:\\SSH keys\\100%\\id_rsa';
+  const config = { groups: [{id:'g',name:'Work'}, {id:'e',name:'Empty'}, {id:'x',name:'Excluded'}],
+    profileDefaults: {ssh:{options:{auth:'publicKey',privateKeys:['file://' + path]}}},
+    profiles: ['one','two','three'].map((name, i) => ({name, type:'ssh', group: i === 2 ? 'x' : 'g',
+      options:{host:name + '.test',password:'SECRET', ...(i === 2 ? {privateKeys:['/excluded.key']} : {})}})) };
+  h.context.ui.openFile = async () => ({data:JSON.stringify(config),handleId:'in'});
+  const plan = await h.preview();
+  const selection = createSelection(plan);
+  assert.equal(selection.hosts.size, 3);
+  assert.equal(selection.groups.size, 3);
+  selection.group('Excluded', false);
+  assert.equal(canApplyDirectly(selection), false);
+  assert.ok(await h.preview.saveSelection(selection));
+  assert.doesNotMatch(h.saved[0], /SECRET|excluded\.key|three\.test|Excluded/);
+  const {output} = await h.run(h.saved[0]);
+  const drafts = normalizePluginImporterRecords(output);
+  assert.deepEqual(drafts.errors, []);
+  const baseline = { hosts: [], keys: [], identities: [], snippets: [], customGroups: [] };
+  const merged = mergePluginImporterDrafts(baseline, drafts);
+  assert.deepEqual(merged.customGroups.sort(), ['Empty', 'Work']);
+  assert.equal(merged.keys.length, 1);
+  assert.equal(merged.keys[0].privateKey, '');
+  assert.equal(merged.hosts.length, 2);
+  for (const host of merged.hosts) {
+    const auth = resolveHostAuth({host, keys:merged.keys, identities:[]});
+    assert.equal(auth.identityFilePath, path);
+    assert.equal(auth.authMethod, 'key');
+  }
+});
+
+test('a missing parent deselects its subtree, and selecting a host restores only required groups', async () => {
+  const h = harness();
+  const row = {action:'add',host:{...base,group:'A/B'}};
+  const other = {action:'add',host:{...base,group:'Another'}};
+  const s = createSelection({rows:[row, other],newGroups:['A','A/B','A/C','Another']});
+  s.group('A', false);
+  assert.deepEqual([...s.hosts], [other]);
+  assert.deepEqual([...s.groups], ['Another']);
+  s.host(row, true);
+  assert.deepEqual([...s.groups].sort(), ['A','A/B','Another']);
+  assert.equal(canApplyDirectly(s), true);
+  s.host(row, false);
+  s.host(other, false);
+  assert.equal(canApplyDirectly(s), false);
+  await h.preview.saveSelection(s);
+  const {output} = await h.run(h.saved[0]);
+  assert.deepEqual(output.map(record => record.draft.value.path).sort(), ['A','A/B','Another']);
+});
+
+test('stale existing groups cannot be implicitly recreated by selected imports or inline drafts', async () => {
+  const h = harness();
+  const row = {action:'add', host:base};
+  const s = createSelection({rows:[row], newGroups:[]});
+  await h.preview.saveSelection(s);
+  await assert.rejects(h.run(h.saved[0]), /分组现已缺失/);
+  await assert.rejects(h.preview.apply(row, s.groups), /目标分组/);
+  assert.deepEqual(h.edits, []);
+});
+
+test('consecutive selected hosts in the same group recheck newly added members', async () => {
+  const selected = [];
+  const h = harness(selected);
+  const profiles = ['one', 'two'].map(name => ({type:'ssh', group:'g', name, options:{host:name}}));
+  const data = JSON.stringify({groups:[{id:'g',name:'Work'}], profiles});
+  h.context.ui.openFile = async () => ({data,handleId:'in'});
+  h.context.ui.reopenFileHandle = async () => ({found:true,data,handleId:'again'});
+  h.context.vault.listGroups = async () => ({groups:[{path:'Work',hostCount:selected.length}]});
+  const [first, second] = (await h.preview()).rows;
+  assert.ok(await h.preview.apply(first, new Set()));
+  selected.push({...first.host, protocol:'ssh'});
+  h.context.vault.selectHosts = async () => ({cancelled:true});
+  assert.equal(await h.preview.apply(second, new Set(), true), false);
+  assert.equal(h.edits.length, 1);
+  h.context.vault.selectHosts = async () => ({hosts:[{metadata:selected[0],hostBindingToken:'host-0'}]});
+  assert.ok(await h.preview.apply(second, new Set(), true));
+  assert.deepEqual(h.edits.map(edit => edit.draft.hostname), ['one','two']);
+});
+
+test('only active local key paths are used, and unsupported references never expose their contents', () => {
+  const parse = (refs, auth) => readProfiles({profiles:[{type:'ssh',name:'h',options:{host:'h',auth,privateKeys:refs}}]});
+  assert.deepEqual(parse(['file:///a b/%23key'], 'publicKey').hosts[0].keyPaths, ['/a b/%23key']);
+  assert.equal(parse(['~/.ssh/id_rsa'], 'password').hosts[0].keyPaths, undefined);
+  const multi = parse(['vault://SECRET','~/.ssh/id_rsa','/alt.key','~/.ssh/id_rsa']);
+  assert.deepEqual(multi.hosts[0].keyPaths, ['~/.ssh/id_rsa', '/alt.key']);
+  assert.match(multi.notices[0], /首个/);
+  const invalid = parse(['vault://SECRET', '-----BEGIN PRIVATE KEY-----\nSECRET']);
+  assert.equal(invalid.hosts[0].keyPaths, undefined);
+  assert.doesNotMatch(JSON.stringify(invalid), /SECRET/);
+});
+
+test('an already imported host retains its Tabby key paths for manual review without a duplicate draft', async () => {
+  const h = harness([old]);
+  const source = yaml.replace('auth: password', 'auth: publicKey').replace('[PRIVATE_KEY]', '["file:///first.key", "/second.key"]');
+  h.context.ui.openFile = async () => ({data:source, handleId:'in'});
+  const [row] = (await h.preview.authorize()).rows;
+  assert.equal(row.action, 'same');
+  assert.deepEqual(row.host.keyPaths, ['/first.key', '/second.key']);
+  const copied = [];
+  h.context.clipboard = {writeText: async path => { copied.push(path); return true; }};
+  assert.ok(await h.preview.copyKeyPath(row, '/second.key'));
+  assert.deepEqual(copied, ['/second.key']);
+  assert.throws(() => h.preview.copyKeyPath(row, '/other.key'));
+  const {output} = await h.run(source);
+  assert.ok(!output.some(record => ['host','key'].includes(record.draft?.kind)));
+  assert.deepEqual(h.edits, []);
 });
 
 test('partial selection cannot emit a new host and cancellation stops preview', async () => {

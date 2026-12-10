@@ -13,7 +13,7 @@ export async function build() {
   const yamlRoot = dirname(require.resolve('js-yaml/package.json'));
   await mkdir(stage, { recursive: true });
   await writeFile(join(stage, 'version.mjs'), 'export const version = ' + JSON.stringify(version) + ';\n');
-  for (const file of ['netcatty.plugin.json', 'host.mjs', 'plugin.mjs', 'planner.mjs', 'config-file.mjs', 'preview-page.mjs', 'vault-preview.mjs']) {
+  for (const file of ['netcatty.plugin.json', 'host.mjs', 'plugin.mjs', 'planner.mjs', 'config-file.mjs', 'preview-page.mjs', 'vault-preview.mjs', 'selection.mjs']) {
     await copyFile('src/' + file, join(stage, file));
   }
   await bundle({

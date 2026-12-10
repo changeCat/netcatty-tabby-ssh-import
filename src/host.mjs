@@ -43,17 +43,26 @@ const css = `
     padding: 14px 18px; border: 1px solid var(--plugin-line); border-radius: 10px; background: var(--plugin-tint);
   }
   .result-group h3 { display: flex; align-items: center; gap: 8px; font-size: 14px; }
-  .result-group h3 span {
+  .result-group h3 > span {
     padding: 0 8px; border-radius: 12px; background: hsl(var(--muted)); color: hsl(var(--muted-foreground));
     font-size: 12px; font-variant-numeric: tabular-nums;
   }
   .item-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .selection-option { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
+  .selection-option input { flex: none; margin: 0; accent-color: hsl(var(--primary)); }
+  .result-group h3 .selection-option { margin-left: auto; font-size: 13px; font-weight: 500; }
   .result-group > div, .result-sections summary + div { margin-top: 12px; }
   .result-sections summary { font-weight: 600; cursor: pointer; }
   .apply-section { margin-top: 14px; }
   .apply-section > div, .pager, .tabby-preview article > button, .tabby-preview article > .actions { margin-top: 14px; }
   .tabby-preview h4 { font-size: 16px; }
   .tabby-preview code { font-size: 13px; }
+  .key-review > p { margin: 8px 0 12px; }
+  .key-review input { max-width: 100%; width: 22rem; padding: 7px 10px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--plugin-line); border-radius: 6px; }
+  .key-review article h4 { margin-bottom: 8px; font-size: 14px; }
+  .key-path { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+  .key-path code { min-width: 0; user-select: text; }
+  .key-path button { padding: 2px 8px; font-size: 12px; }
   .tabby-preview article p:empty { display: none; }
   .tabby-preview article p button { margin: 4px 8px; }
   .table-scroll { max-width: 100%; overflow-x: auto; margin: 12px 0; }
