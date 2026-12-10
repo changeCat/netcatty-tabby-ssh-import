@@ -72,13 +72,18 @@ async function plan(context, source) {
 
 function makePlan(source, { groups, selected, complete }) {
   const rows = compare(source.hosts, selected, complete);
+  const notices = [...source.notices];
+  for (const row of rows) {
+    const notice = source.importKeyNotices.get(row.host);
+    if (row.action === 'add' && notice) notices.push(notice);
+  }
   const known = new Set(groups.map(group => group.path));
   const missing = source.groupPaths.filter(path => !known.has(path));
   if (source.allowedGroups && missing.some(path => !source.allowedGroups.has(path))) {
     throw new Error('勾选时已存在的分组现已缺失，请重新预览并选择要创建的分组。');
   }
-  if (groups.length >= 1000) return { rows, newGroups: [], notices: [...source.notices, ...missing.map(path => '分组清单达到客户端上限，请手动核对：' + path)] };
-  return { rows, newGroups: missing, notices: source.notices };
+  if (groups.length >= 1000) return { rows, newGroups: [], notices: [...notices, ...missing.map(path => '分组清单达到客户端上限，请手动核对：' + path)] };
+  return { rows, newGroups: missing, notices };
 }
 
 function records({ rows, newGroups, notices }) {

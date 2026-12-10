@@ -125,21 +125,50 @@ export function mountPreview(root, preview, version) {
   }
   function existingKeyReview(rows) {
     const box = el('section'), search = el('input'), matches = el('div');
+    const ignored = el('details'), summary = el('summary'), ignoredList = el('div');
+    const title = el('h3', '本地密钥核对'), count = el('span');
+    title.append(count);
     box.className = 'result-group key-review';
     search.type = 'text';
     search.placeholder = '搜索主机名、地址或分组';
     search.setAttribute('aria-label', search.placeholder);
-    const title = el('h3', '已有主机的本地密钥');
-    title.append(el('span', String(rows.length)));
-    box.append(title, el('p', '这里列出 Tabby 配置的路径。要补配密钥，请编辑 Netcatty 中的原主机，在「本地密钥文件」中粘贴路径，按回车添加，再保存主机。'), search, matches);
+    ignored.append(summary, ignoredList);
+    box.append(title, el('p', '这里列出 Tabby 的本地密钥路径。Netcatty 的绑定需手动核对，可以忽略已确认的主机。'), search, matches);
+    function entry(row) {
+      const card = el('article'), label = el('label'), input = el('input');
+      input.type = 'checkbox';
+      input.checked = row.keyIgnored;
+      label.className = 'selection-option';
+      label.append(input, el('span', '忽略此主机的密钥提示'));
+      input.onchange = async () => {
+        if (busy) { input.checked = row.keyIgnored; return; }
+        lock(true);
+        try {
+          await preview.setKeyIgnored(row, input.checked);
+          if (active) draw();
+        } catch (error) {
+          input.checked = row.keyIgnored;
+          status.textContent = error.message || '保存忽略设置失败，请重试。';
+        } finally { if (active) lock(false); }
+      };
+      card.append(el('h4', describe(row.host)), row.host.keyPaths?.length
+        ? keyPaths(row) : el('p', 'Tabby 当前没有可识别的本地密钥路径。'), label);
+      return card;
+    }
     function draw() {
       const term = search.value.trim().toLowerCase();
       const filtered = rows.filter(row => describe(row.host).toLowerCase().includes(term));
-      matches.replaceChildren(filtered.length ? paged(filtered, row => {
-        const entry = el('article');
-        entry.append(el('h4', describe(row.host)), keyPaths(row));
-        return entry;
-      }, 4) : el('p', '没有匹配的主机。'));
+      const pending = filtered.filter(row => !row.keyIgnored);
+      const skipped = filtered.filter(row => row.keyIgnored);
+      count.textContent = String(rows.filter(row => !row.keyIgnored).length);
+      matches.replaceChildren();
+      if (pending.length) matches.append(paged(pending, entry, 4));
+      if (!filtered.length) matches.append(el('p', '没有匹配的主机。'));
+      if (skipped.length) {
+        summary.textContent = '已忽略的密钥提示（' + skipped.length + '）';
+        ignoredList.replaceChildren(paged(skipped, entry, 4));
+        if (!ignored.parentNode) box.append(ignored);
+      } else ignored.remove();
     }
     search.oninput = draw;
     draw();
@@ -148,7 +177,6 @@ export function mountPreview(root, preview, version) {
   function hostCard(row, plan) {
     const card = el('article'), host = row.host;
     card.append(el('h4', (host.group || '未分组') + ' / ' + host.label), el('p', row.kept ? '使用 Netcatty 当前值' : actions[row.action]));
-    if (host.keyPaths?.length) card.append(el('p', 'Tabby 本地密钥文件（需手动核对）'), keyPaths(row));
     if (row.action === 'manual' || row.action === 'rename') {
       const old = row.targets[0];
       const changes = fields.filter(([key]) => value(old, key) !== value(host, key));
@@ -218,6 +246,7 @@ export function mountPreview(root, preview, version) {
     function option(label, selected, toggle) {
       const line = el('label'), input = el('input');
       input.type = 'checkbox';
+      input.className = 'import-choice';
       input.checked = selected();
       checks.set(input, selected);
       input.onchange = () => {
@@ -229,7 +258,7 @@ export function mountPreview(root, preview, version) {
       return line;
     }
     function updateSelection() {
-      for (const input of results.querySelectorAll('input[type="checkbox"]')) input.checked = checks.get(input)();
+      for (const input of results.querySelectorAll('input.import-choice')) input.checked = checks.get(input)();
       count.textContent = '已选 ' + selection.hosts.size + ' 台主机、' + selection.groups.size + ' 个新分组';
       apply.disabled = !(selection.hosts.size || selection.groups.size);
       const direct = canApplyDirectly(selection);
@@ -268,8 +297,8 @@ export function mountPreview(root, preview, version) {
       }
     });
     const unchanged = el('details');
-    const reviewKeys = same.filter(row => row.host.keyPaths?.length)
-      .sort((a, b) => a.host.keyPaths.length - b.host.keyPaths.length);
+    const reviewKeys = plan.rows.filter(row => typeof row.keyIgnored === 'boolean')
+      .sort((a, b) => (a.host.keyPaths?.length ?? 0) - (b.host.keyPaths?.length ?? 0));
     unchanged.append(el('summary', '连接字段已一致的主机（' + same.length + '）'), paged(same, row => el('p', describe(row.host))));
     results.replaceChildren();
     const missing = [...new Set(pending.filter(row => row.action === 'incomplete').map(row => row.host.group || '未分组'))];

@@ -5,7 +5,7 @@
   "displayName": "Tabby SSH 导入",
   "description": "同组匹配 SSH 名称和地址，导入新主机和分组，核对地址变化与重名。",
   "publisher": "community",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "license": "MIT",
   "engines": {
     "netcatty": ">=1.2.2",

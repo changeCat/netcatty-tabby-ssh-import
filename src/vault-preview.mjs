@@ -5,11 +5,24 @@ const storageKey = 'previewHostBindings';
 const identity = host => JSON.stringify([host.group || '', host.label, host.hostname, host.username, host.port ?? 22]);
 
 const keepPrefix = 'keep.';
+const keyReviewPrefix = 'keyReview.';
 const canKeep = row => ['manual', 'rename'].includes(row.action) && row.targets.length === 1;
-async function decisionKey(row) {
-  const pair = JSON.stringify([identity(row.host), identity(row.targets[0])]);
-  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pair)));
-  return keepPrefix + [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+async function digest(value) {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+  return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+const decisionKey = async row => keepPrefix + await digest(JSON.stringify([identity(row.host), identity(row.targets[0])]));
+const keyReviewKey = async row => keyReviewPrefix + await digest(identity(row.host));
+const keyVersion = row => digest(JSON.stringify(row.host.keyPaths ?? []));
+
+async function loadKeyReviews(storage, plan) {
+  const saved = new Set(Array.from(await storage.keys({ prefix: keyReviewPrefix })).filter(key => key.startsWith(keyReviewPrefix)));
+  await Promise.all(plan.rows.filter(row => row.action === 'same' || canKeep(row)).map(async row => {
+    const key = saved.size ? await keyReviewKey(row) : null;
+    if (key && saved.has(key)) row.keyIgnored = (await storage.get(key)) === (await keyVersion(row));
+    else if (row.host.keyPaths?.length) row.keyIgnored = false;
+  }));
+  return plan;
 }
 
 export async function markKept(storage, plan) {
@@ -55,7 +68,8 @@ export function createVaultPreview(context, readConfig, makePlan) {
       rootComplete = await context.ui.confirm({ title: '核对未分组主机', message: '已共享 ' + count + ' 台未分组主机。这是目前全部未分组主机吗？', confirmLabel: '是，本次按此核对', cancelLabel: '待核对' });
     }
     const { groups } = await context.vault.listGroups();
-    return markKept(context.storage, makePlan(source, { groups, selected, complete: coverage(groups, selected, rootComplete) }));
+    const plan = await markKept(context.storage, makePlan(source, { groups, selected, complete: coverage(groups, selected, rootComplete) }));
+    return loadKeyReviews(context.storage, plan);
   }
 
   preview.authorize = () => preview(false, true);
@@ -79,6 +93,13 @@ export function createVaultPreview(context, readConfig, makePlan) {
   preview.copyKeyPath = (row, path) => {
     if (!row.host.keyPaths?.includes(path)) throw new Error('请选择此主机的本地密钥路径。');
     return context.clipboard.writeText(path, '复制本地密钥文件路径');
+  };
+  preview.setKeyIgnored = async (row, ignored) => {
+    if (typeof row.keyIgnored !== 'boolean') throw new Error('请选择已有主机的密钥核对项。');
+    const key = await keyReviewKey(row);
+    if (ignored) await context.storage.set(key, await keyVersion(row));
+    else await context.storage.delete(key);
+    row.keyIgnored = ignored;
   };
   preview.apply = async (row, allowedGroups, reauthorizeGroup = false) => {
     if (applying) throw new Error('正在应用另一项变更。');

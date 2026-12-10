@@ -48,6 +48,7 @@ export function readProfiles(config) {
     return path;
   };
   const notices = [], hosts = [];
+  const importKeyNotices = new Map();
   const groupPaths = new Set();
   for (const id of groups.keys()) {
     try { groupPaths.add(resolve(id)); }
@@ -71,18 +72,19 @@ export function readProfiles(config) {
       }
       const auth = option('auth', null);
       const refs = option('privateKeys', []);
-      let keyPaths = [];
+      const host = { label, hostname, username, port, group };
       if ((!auth || auth === 'publicKey' || auth === 'auto') && Array.isArray(refs) && refs.length) {
-        keyPaths = [...new Set(refs.map(localKeyPath).filter(Boolean))];
-        if (!keyPaths.length) notices.push(label + '：密钥不是可识别的本地文件路径，请在 Netcatty 中核对认证。');
-        else if (keyPaths.length > 1) notices.push(label + '：新增主机时仅绑定首个本地密钥文件。');
+        const keyPaths = [...new Set(refs.map(localKeyPath).filter(Boolean))];
+        if (keyPaths.length) host.keyPaths = keyPaths;
+        if (!keyPaths.length) importKeyNotices.set(host, label + '：密钥不是可识别的本地文件路径，请在 Netcatty 中核对认证。');
+        else if (keyPaths.length > 1) importKeyNotices.set(host, label + '：新增主机时仅绑定首个本地密钥文件。');
       }
-      hosts.push({ label, hostname, username, port, group, ...(keyPaths.length ? { keyPaths } : {}) });
+      hosts.push(host);
     } catch (error) {
       notices.push('待确认 SSH 配置 #' + (index + 1) + ' ' + label + '：' + error.message);
     }
   }
-  return { hosts, groupPaths: [...groupPaths], notices };
+  return { hosts, groupPaths: [...groupPaths], notices, importKeyNotices };
 }
 
 function lookup(hosts) {

@@ -58,7 +58,8 @@ const css = `
   .tabby-preview h4 { font-size: 16px; }
   .tabby-preview code { font-size: 13px; }
   .key-review > p { margin: 8px 0 12px; }
-  .key-review input { max-width: 100%; width: 22rem; padding: 7px 10px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--plugin-line); border-radius: 6px; }
+  .key-review > input { max-width: 100%; width: 22rem; padding: 7px 10px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--plugin-line); border-radius: 6px; }
+  .key-review article > label, .key-review details { margin-top: 10px; }
   .key-review article h4 { margin-bottom: 8px; font-size: 14px; }
   .key-path { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
   .key-path code { min-width: 0; user-select: text; }
